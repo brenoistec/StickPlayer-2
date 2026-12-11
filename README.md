@@ -4,6 +4,11 @@ Um mini ecrã e comando para o Spotify, feito num **M5Stack StickS3** (ESP32-S3)
 
 Mostra a música que está a tocar na tua conta do Spotify, em qualquer dispositivo (computador, telemóvel, coluna), e permite controlá-la com os botões do Stick.
 
+<p align="center">
+  <img src="imagens/stickplayer.jpg" alt="StickPlayer no ecrã inicial" width="48%">
+  <img src="imagens/stickplayer-lado.jpg" alt="Lateral do StickS3 com o botão lateral" width="48%">
+</p>
+
 ## Funcionalidades
 
 - **Música a tocar:** capa do álbum, nome (desliza se for comprido), artista, barra de progresso e tempos.
