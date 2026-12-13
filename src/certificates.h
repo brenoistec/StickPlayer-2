@@ -1,8 +1,8 @@
-// Gerado automaticamente por gerar_certificados.py
-// Certificados raiz usados pelos servidores do Spotify.
+// Generated automatically by generate_certificates.py
+// Root certificates used by Spotify servers.
 #pragma once
 
-const char RAIZES_CA[] PROGMEM =
+const char ROOT_CAS[] PROGMEM =
 // Starfield Root Certificate Authority - G2
 "-----BEGIN CERTIFICATE-----\n"
 "MIID3TCCAsWgAwIBAgIBADANBgkqhkiG9w0BAQsFADCBjzELMAkGA1UEBhMCVVMx\n"

@@ -1,52 +1,38 @@
-// StickPlayer - versao 8: HTTPS verificado
+// StickPlayer - a mini Spotify display and remote for the M5Stack StickS3.
 //
-//  - O Stick so fala com servidores cujo certificado e assinado por uma
-//    autoridade de confianca (lista em certificados.h). Protege contra
-//    alguem na rede se fazer passar pelo Spotify e roubar o token.
-//  - Acerta o relogio pela internet (NTP) no arranque, porque a validacao
-//    dos certificados pode precisar da data certa.
-//  - Se algo falhar, poe VERIFICAR_HTTPS = false para voltar ao modo antigo.
+//  Blue button, single click -> play / pause
+//  Blue button, double click -> previous track
+//  Side button               -> next track
 //
-// StickPlayer - versao 7 (sem controlo de volume)
+// How it works
+// ------------
+// The ESP32-S3 has 2 cores:
+//  - Core 1 (the normal Arduino loop): draws the screen ~30x/s and reads the buttons.
+//  - Core 0 (the "network" task): talks to Spotify (slow HTTPS requests).
+// So network requests never freeze the marquee or the progress bar.
+// Data shared between the two cores is protected by a mutex: only one core
+// at a time may touch it.
 //
-//  Botao azul, 1 clique  -> play / pausa
-//  Botao azul, 2 cliques -> musica anterior
-//  Botao lateral         -> proxima musica
+// Other features
+// --------------
+//  - Album cover (downloaded from Spotify, only when the track changes)
+//  - Scrolling track title (marquee) when it does not fit
+//  - Drawing into an off-screen sprite -> no flicker
+//  - Accents are stripped (e -> e) because the FreeSans fonts are ASCII only
+//  - Battery indicator
+//  - Verified HTTPS: the Stick only talks to servers whose certificate is signed
+//    by a root listed in certificates.h. The clock is synced over NTP first,
+//    because certificate validation needs the correct date.
+//    If something fails, set VERIFY_HTTPS = false to go back to insecure mode.
 //
-//  Os avisos (erros dos comandos) ficam 4 s no ecra.
-//
-// ---------------------------------------------------------------------
-// Passo 5: poupar bateria
-//
-// - Musica a tocar: ecra normal, pergunta ao Spotify a cada 3 s.
-// - Em pausa / nada a tocar ha 30 s: ecra escurece, pergunta a cada 10 s.
-// - Ao fim de 2 min sem atividade: ecra apaga, pergunta a cada 15 s.
-// - Carregar num botao com o ecra escuro/apagado SO acorda o ecra
-//   (nao manda pausa/proxima por engano).
-// - Se a musica comecar a tocar noutro dispositivo, o ecra acorda sozinho.
-//
-// ---------------------------------------------------------------------
-// Passo 4: animacao sem paragens (2 nucleos)
-//
-// O ESP32-S3 tem 2 nucleos:
-//  - Nucleo 1 (loop normal do Arduino): desenha o ecra ~30x/s e le os botoes.
-//  - Nucleo 0 (tarefa "rede"): fala com o Spotify (pedidos HTTPS lentos).
-// Assim os pedidos ja nao congelam o marquee/barra.
-// Os dados partilhados entre os dois sao protegidos por um "mutex" (trinco):
-// so um nucleo de cada vez lhes pode mexer.
-//
-// --- descricao do passo 3 (visual) mantem-se: ---
-//
-//  Botao azul (BtnA)    -> play / pausa
-//  Botao lateral (BtnB) -> proxima musica
-//
-// Novidades em relacao ao passo 2:
-//  - capa do album (descarregada do Spotify, so quando a musica muda)
-//  - nome da musica a deslizar (marquee) quando nao cabe
-//  - letras mais bonitas (FreeSans) e cores do Spotify
-//  - desenho num "sprite" (buffer em memoria) -> sem piscar
-//  - acentos convertidos (e -> e) porque estas letras nao tem acentos
-//  - bateria no canto
+// Battery saving
+// --------------
+//  - Music playing: normal screen, polls Spotify every 3 s.
+//  - Paused / nothing playing for 30 s: screen dims, polls every 10 s.
+//  - After 2 min without activity: screen off, polls every 15 s.
+//  - Pressing a button while the screen is dim/off ONLY wakes the screen
+//    (it does not send pause/next by mistake).
+//  - If music starts playing on another device, the screen wakes up by itself.
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -55,80 +41,79 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include "secrets.h"
-#include "certificados.h"
+#include "certificates.h"
 #include <time.h>
 
-const bool VERIFICAR_HTTPS = true;
+const bool VERIFY_HTTPS = true;
 
-void prepararCliente(WiFiClientSecure& c) {
-  if (VERIFICAR_HTTPS) c.setCACert(RAIZES_CA);
+void prepareClient(WiFiClientSecure& c) {
+  if (VERIFY_HTTPS) c.setCACert(ROOT_CAS);
   else c.setInsecure();
 }
 
-// ---------- sincronizacao entre nucleos ----------
-SemaphoreHandle_t trinco;   // mutex recursivo
-#define BLOQUEAR() xSemaphoreTakeRecursive(trinco, portMAX_DELAY)
-#define LIBERTAR() xSemaphoreGiveRecursive(trinco)
+// ---------- synchronisation between cores ----------
+SemaphoreHandle_t stateMutex;   // recursive mutex
+#define LOCK_STATE()   xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY)
+#define UNLOCK_STATE() xSemaphoreGiveRecursive(stateMutex)
 
-enum Comando { NENHUM = 0, PAUSAR = 1, TOCAR = 2, PROXIMA = 3, ANTERIOR = 4 };
-volatile int comandoPendente = NENHUM;   // botao -> tarefa de rede
+enum Command { CMD_NONE = 0, CMD_PAUSE = 1, CMD_PLAY = 2, CMD_NEXT = 3, CMD_PREVIOUS = 4 };
+volatile int pendingCommand = CMD_NONE;   // buttons -> network task
 
-// Aviso temporario (fica X segundos no ecra, mesmo que o Spotify responda)
-String aviso = "";
-unsigned long avisoAte = 0;
+// Temporary notice (stays on screen for a few seconds, even if Spotify answers)
+String notice = "";
+unsigned long noticeUntil = 0;
 
-unsigned long ignorarCliquesAte = 0;     // depois de acordar o ecra
+unsigned long ignoreClicksUntil = 0;      // after waking the screen
 
-// ---------- poupanca de bateria (podes ajustar estes valores) ----------
-const uint8_t BRILHO_NORMAL = 150;            // 0..255
-const uint8_t BRILHO_BAIXO = 20;
-const unsigned long TEMPO_ESCURECER = 30000;  // 30 s sem atividade
-const unsigned long TEMPO_APAGAR = 120000;    // 2 min sem atividade
+// ---------- battery saving (adjust these values if you like) ----------
+const uint8_t BRIGHTNESS_NORMAL = 150;           // 0..255
+const uint8_t BRIGHTNESS_LOW = 20;
+const unsigned long DIM_AFTER_MS = 30000;        // 30 s without activity
+const unsigned long SLEEP_AFTER_MS = 120000;     // 2 min without activity
 
-enum ModoEcra { ECRA_NORMAL = 0, ECRA_ESCURO = 1, ECRA_APAGADO = 2 };
-volatile int modoEcra = ECRA_NORMAL;
-unsigned long ultimaAtividade = 0;
+enum ScreenMode { SCREEN_NORMAL = 0, SCREEN_DIM = 1, SCREEN_OFF = 2 };
+volatile int screenMode = SCREEN_NORMAL;
+unsigned long lastActivity = 0;
 
-// ---------- cores (definidas no setup) ----------
-uint16_t VERDE, CINZA_TXT, CINZA_BARRA, FUNDO, LARANJA;
+// ---------- colours (set in setup) ----------
+uint16_t COL_GREEN, COL_GREY_TEXT, COL_GREY_BAR, COL_BACKGROUND, COL_ORANGE;
 
-// ---------- ecra ----------
-M5Canvas tela(&M5.Display);   // buffer do ecra inteiro (240x135)
-M5Canvas capa(&M5.Display);   // capa do album (64x64)
-const int TAM_CAPA = 64;
-bool temCapa = false;
+// ---------- screen ----------
+M5Canvas screen(&M5.Display);   // buffer for the whole screen (240x135)
+M5Canvas cover(&M5.Display);    // album cover (64x64)
+const int COVER_SIZE = 64;
+bool hasCover = false;
 
-// ---------- estado Spotify ----------
+// ---------- Spotify state ----------
 Preferences prefs;
 String refreshToken;
 String accessToken;
-unsigned long tokenExpiraEm = 0;
+unsigned long tokenExpiresAt = 0;
 
-String idMusica = "";
-String musica = "";
-String artista = "";
-String urlCapa = "";
-bool aTocar = false;
-long progressoMs = 0;
-unsigned long momentoProgresso = 0;   // millis() em que recebemos o progressoMs
-long duracaoMs = 1;
-String estado = "A arrancar...";
+String trackId = "";
+String track = "";
+String artist = "";
+bool isPlaying = false;
+long progressMs = 0;
+unsigned long progressTimestamp = 0;   // millis() when progressMs was received
+long durationMs = 1;
+String status = "Starting...";
 
-const unsigned long INTERVALO_PEDIDO = 3000;
+const unsigned long POLL_INTERVAL_PLAYING_MS = 3000;
 
-// ---------- marquee (texto a deslizar) ----------
-int deslocamento = 0;
-unsigned long inicioPausaMarquee = 0;
-unsigned long ultimoPasso = 0;
-const int ESPACO_MARQUEE = 40;
+// ---------- marquee (scrolling text) ----------
+int scrollOffset = 0;
+unsigned long marqueePauseStart = 0;
+unsigned long lastScrollStep = 0;
+const int MARQUEE_GAP = 40;
 
 // =====================================================================
-// Acentos: as letras FreeSans so tem ASCII, por isso convertemos UTF-8
+// Accents: the FreeSans fonts only contain ASCII, so we convert UTF-8
 // "Ele É" -> "Ele E", "Coração" -> "Coracao"
 // =====================================================================
-String semAcentos(const String& in) {
-  // Tabela para U+00C0 ... U+00FF (bytes UTF-8: 0xC3 0x80 ... 0xC3 0xBF)
-  static const char tabela[] =
+String stripAccents(const String& in) {
+  // Table for U+00C0 ... U+00FF (UTF-8 bytes: 0xC3 0x80 ... 0xC3 0xBF)
+  static const char table[] =
     "AAAAAA" "A" "C" "EEEE" "IIII" "D" "N" "OOOOO" "x" "O" "UUUU" "Y" "T" "s"
     "aaaaaa" "a" "c" "eeee" "iiii" "d" "n" "ooooo" "/" "o" "uuuu" "y" "t" "y";
 
@@ -139,16 +124,16 @@ String semAcentos(const String& in) {
   size_t i = 0;
   while (i < n) {
     uint8_t c = p[i];
-    if (c < 0x80) {                                   // ASCII normal
+    if (c < 0x80) {                                   // plain ASCII
       out += (char)c;
       i++;
-    } else if (c == 0xC3 && i + 1 < n) {              // letras acentuadas latinas
-      out += tabela[p[i + 1] - 0x80];
+    } else if (c == 0xC3 && i + 1 < n) {              // accented Latin letters
+      out += table[p[i + 1] - 0x80];
       i += 2;
-    } else if (c == 0xC2 && i + 1 < n && p[i + 1] == 0xA0) {  // espaco especial
+    } else if (c == 0xC2 && i + 1 < n && p[i + 1] == 0xA0) {  // non-breaking space
       out += ' ';
       i += 2;
-    } else if (c == 0xE2 && i + 2 < n && p[i + 1] == 0x80) {  // pontuacao tipografica
+    } else if (c == 0xE2 && i + 2 < n && p[i + 1] == 0x80) {  // typographic punctuation
       switch (p[i + 2]) {
         case 0x98: case 0x99: out += '\''; break;     // ‘ ’
         case 0x9C: case 0x9D: out += '"'; break;      // “ ”
@@ -157,7 +142,7 @@ String semAcentos(const String& in) {
         default: out += '?';
       }
       i += 3;
-    } else {                                          // outro alfabeto: '?'
+    } else {                                          // other alphabet: '?'
       int len = 1;
       if ((c & 0xE0) == 0xC0) len = 2;
       else if ((c & 0xF0) == 0xE0) len = 3;
@@ -169,283 +154,284 @@ String semAcentos(const String& in) {
   return out;
 }
 
-// Corta o texto com "..." se nao couber (usa a letra atual da 'tela')
-String caber(const String& texto, int larguraMax) {
-  if (tela.textWidth(texto) <= larguraMax) return texto;
-  String t = texto;
-  while (t.length() > 0 && tela.textWidth(t + "...") > larguraMax) t.remove(t.length() - 1);
+// Cuts the text with "..." if it does not fit (uses the current font of 'screen')
+String fitText(const String& text, int maxWidth) {
+  if (screen.textWidth(text) <= maxWidth) return text;
+  String t = text;
+  while (t.length() > 0 && screen.textWidth(t + "...") > maxWidth) t.remove(t.length() - 1);
   return t + "...";
 }
 
-String formatarTempo(long ms) {
+String formatTime(long ms) {
   char b[12];
   snprintf(b, sizeof(b), "%ld:%02ld", ms / 60000, (ms / 1000) % 60);
   return String(b);
 }
 
-long progressoAgora() {
-  long p = progressoMs;
-  if (aTocar) p += millis() - momentoProgresso;
-  if (p > duracaoMs) p = duracaoMs;
+long currentProgress() {
+  long p = progressMs;
+  if (isPlaying) p += millis() - progressTimestamp;
+  if (p > durationMs) p = durationMs;
   return p;
 }
 
 // =====================================================================
-// Desenho
+// Drawing
 // =====================================================================
-void desenharBateria(int xDireita, int y) {
-  int nivel = M5.Power.getBatteryLevel();
-  if (nivel < 0) return;
-  // corpo 18x9 + "biquinho"
-  int x = xDireita - 21;
-  tela.drawRoundRect(x, y, 18, 9, 2, CINZA_TXT);
-  tela.fillRect(x + 18, y + 3, 2, 3, CINZA_TXT);
-  int cheio = (14 * nivel) / 100;
-  tela.fillRect(x + 2, y + 2, cheio, 5, nivel <= 20 ? TFT_RED : CINZA_TXT);
+void drawBattery(int rightX, int y) {
+  int level = M5.Power.getBatteryLevel();
+  if (level < 0) return;
+  // 18x9 body + small "tip"
+  int x = rightX - 21;
+  screen.drawRoundRect(x, y, 18, 9, 2, COL_GREY_TEXT);
+  screen.fillRect(x + 18, y + 3, 2, 3, COL_GREY_TEXT);
+  int filled = (14 * level) / 100;
+  screen.fillRect(x + 2, y + 2, filled, 5, level <= 20 ? TFT_RED : COL_GREY_TEXT);
 }
 
-void ecraEspera() {
-  // Icone: circulo verde com uma nota musical
+void drawIdleScreen() {
+  // Icon: green circle with a musical note
   int cx = 120, cy = 45;
-  tela.fillCircle(cx, cy, 24, VERDE);
-  tela.fillCircle(cx - 8, cy + 9, 5, FUNDO);        // cabeca da nota 1
-  tela.fillCircle(cx + 8, cy + 6, 5, FUNDO);        // cabeca da nota 2
-  tela.fillRect(cx - 4, cy - 12, 3, 21, FUNDO);     // haste 1
-  tela.fillRect(cx + 12, cy - 15, 3, 21, FUNDO);    // haste 2
-  tela.fillTriangle(cx - 4, cy - 12, cx + 15, cy - 15, cx + 15, cy - 9, FUNDO);  // barra
-  tela.fillTriangle(cx - 4, cy - 12, cx - 4, cy - 6, cx + 15, cy - 9, FUNDO);
-  tela.setFont(&fonts::FreeSansBold9pt7b);
-  tela.setTextColor(TFT_WHITE);
-  tela.setTextDatum(top_center);
-  tela.drawString("StickPlayer", 120, 80);
+  screen.fillCircle(cx, cy, 24, COL_GREEN);
+  screen.fillCircle(cx - 8, cy + 9, 5, COL_BACKGROUND);        // note head 1
+  screen.fillCircle(cx + 8, cy + 6, 5, COL_BACKGROUND);        // note head 2
+  screen.fillRect(cx - 4, cy - 12, 3, 21, COL_BACKGROUND);     // stem 1
+  screen.fillRect(cx + 12, cy - 15, 3, 21, COL_BACKGROUND);    // stem 2
+  screen.fillTriangle(cx - 4, cy - 12, cx + 15, cy - 15, cx + 15, cy - 9, COL_BACKGROUND);  // beam
+  screen.fillTriangle(cx - 4, cy - 12, cx - 4, cy - 6, cx + 15, cy - 9, COL_BACKGROUND);
+  screen.setFont(&fonts::FreeSansBold9pt7b);
+  screen.setTextColor(TFT_WHITE);
+  screen.setTextDatum(top_center);
+  screen.drawString("StickPlayer", 120, 80);
 
-  tela.setFont(&fonts::Font2);
-  tela.setTextColor(CINZA_TXT);
-  tela.drawString(caber(estado, 230), 120, 104);
-  tela.setTextDatum(top_left);
+  screen.setFont(&fonts::Font2);
+  screen.setTextColor(COL_GREY_TEXT);
+  screen.drawString(fitText(status, 230), 120, 104);
+  screen.setTextDatum(top_left);
 }
 
-void ecraMusica() {
-  const int xTexto = 8 + TAM_CAPA + 10;        // 82
-  const int largTexto = 240 - xTexto - 8;      // 150
+void drawTrackScreen() {
+  const int textX = 8 + COVER_SIZE + 10;        // 82
+  const int textMaxWidth = 240 - textX - 8;     // 150
 
-  // --- capa ---
-  if (temCapa) {
-    capa.pushSprite(&tela, 8, 10);
+  // --- cover ---
+  if (hasCover) {
+    cover.pushSprite(&screen, 8, 10);
   } else {
-    tela.fillRoundRect(8, 10, TAM_CAPA, TAM_CAPA, 6, CINZA_BARRA);
-    tela.fillCircle(8 + TAM_CAPA / 2, 10 + TAM_CAPA / 2, 14, CINZA_TXT);
-    tela.fillCircle(8 + TAM_CAPA / 2, 10 + TAM_CAPA / 2, 4, CINZA_BARRA);
+    screen.fillRoundRect(8, 10, COVER_SIZE, COVER_SIZE, 6, COL_GREY_BAR);
+    screen.fillCircle(8 + COVER_SIZE / 2, 10 + COVER_SIZE / 2, 14, COL_GREY_TEXT);
+    screen.fillCircle(8 + COVER_SIZE / 2, 10 + COVER_SIZE / 2, 4, COL_GREY_BAR);
   }
 
-  // --- estado (A TOCAR / PAUSA) ---
-  tela.setFont(&fonts::Font0);
-  tela.setTextDatum(top_left);
-  if (aTocar) {
-    tela.setTextColor(VERDE);
-    // 3 barrinhas tipo equalizador
+  // --- state (PLAYING / PAUSED) ---
+  screen.setFont(&fonts::Font0);
+  screen.setTextDatum(top_left);
+  if (isPlaying) {
+    screen.setTextColor(COL_GREEN);
+    // 3 little equaliser bars
     for (int k = 0; k < 3; k++) {
       int h = 3 + ((millis() / 150 + k * 2) % 6);
-      tela.fillRect(xTexto + k * 4, 18 - h, 3, h, VERDE);
+      screen.fillRect(textX + k * 4, 18 - h, 3, h, COL_GREEN);
     }
-    tela.drawString("A TOCAR", xTexto + 16, 11);
+    screen.drawString("PLAYING", textX + 16, 11);
   } else {
-    tela.setTextColor(LARANJA);
-    tela.fillRect(xTexto, 10, 3, 9, LARANJA);
-    tela.fillRect(xTexto + 5, 10, 3, 9, LARANJA);
-    tela.drawString("PAUSA", xTexto + 16, 11);
+    screen.setTextColor(COL_ORANGE);
+    screen.fillRect(textX, 10, 3, 9, COL_ORANGE);
+    screen.fillRect(textX + 5, 10, 3, 9, COL_ORANGE);
+    screen.drawString("PAUSED", textX + 16, 11);
   }
-  desenharBateria(232, 10);
+  drawBattery(232, 10);
 
-  // --- nome da musica (desliza se for comprido) ---
-  tela.setFont(&fonts::FreeSansBold12pt7b);
-  tela.setTextColor(TFT_WHITE);
-  int largMusica = tela.textWidth(musica);
-  const int yMusica = 30;
-  if (largMusica <= largTexto) {
-    tela.drawString(musica, xTexto, yMusica);
+  // --- track name (scrolls if it is long) ---
+  screen.setFont(&fonts::FreeSansBold12pt7b);
+  screen.setTextColor(TFT_WHITE);
+  int trackWidth = screen.textWidth(track);
+  const int trackY = 30;
+  if (trackWidth <= textMaxWidth) {
+    screen.drawString(track, textX, trackY);
   } else {
-    tela.setClipRect(xTexto, yMusica - 2, largTexto, 30);
-    tela.drawString(musica, xTexto - deslocamento, yMusica);
-    tela.drawString(musica, xTexto - deslocamento + largMusica + ESPACO_MARQUEE, yMusica);
-    tela.clearClipRect();
+    screen.setClipRect(textX, trackY - 2, textMaxWidth, 30);
+    screen.drawString(track, textX - scrollOffset, trackY);
+    screen.drawString(track, textX - scrollOffset + trackWidth + MARQUEE_GAP, trackY);
+    screen.clearClipRect();
   }
 
-  // --- artista ---
-  tela.setFont(&fonts::FreeSans9pt7b);
-  tela.setTextColor(CINZA_TXT);
-  tela.drawString(caber(artista, largTexto), xTexto, 58);
+  // --- artist ---
+  screen.setFont(&fonts::FreeSans9pt7b);
+  screen.setTextColor(COL_GREY_TEXT);
+  screen.drawString(fitText(artist, textMaxWidth), textX, 58);
 
-  // --- barra de progresso ---
-  long prog = progressoAgora();
-  const int xBarra = 8, yBarra = 92, largBarra = 224;
-  int cheio = (int)((float)prog / (float)duracaoMs * largBarra);
-  if (cheio > largBarra) cheio = largBarra;
-  tela.fillRoundRect(xBarra, yBarra, largBarra, 4, 2, CINZA_BARRA);
-  if (cheio > 0) tela.fillRoundRect(xBarra, yBarra, cheio, 4, 2, aTocar ? VERDE : TFT_WHITE);
-  tela.fillCircle(xBarra + cheio, yBarra + 2, 5, TFT_WHITE);
+  // --- progress bar ---
+  long progress = currentProgress();
+  const int barX = 8, barY = 92, barWidth = 224;
+  int filled = (int)((float)progress / (float)durationMs * barWidth);
+  if (filled > barWidth) filled = barWidth;
+  screen.fillRoundRect(barX, barY, barWidth, 4, 2, COL_GREY_BAR);
+  if (filled > 0) screen.fillRoundRect(barX, barY, filled, 4, 2, isPlaying ? COL_GREEN : TFT_WHITE);
+  screen.fillCircle(barX + filled, barY + 2, 5, TFT_WHITE);
 
-  // --- tempos ---
-  tela.setFont(&fonts::Font2);
-  tela.setTextColor(CINZA_TXT);
-  tela.setTextDatum(top_left);
-  tela.drawString(formatarTempo(prog), xBarra, 102);
-  tela.setTextDatum(top_right);
-  tela.drawString(formatarTempo(duracaoMs), xBarra + largBarra, 102);
-  tela.setTextDatum(top_left);
+  // --- times ---
+  screen.setFont(&fonts::Font2);
+  screen.setTextColor(COL_GREY_TEXT);
+  screen.setTextDatum(top_left);
+  screen.drawString(formatTime(progress), barX, 102);
+  screen.setTextDatum(top_right);
+  screen.drawString(formatTime(durationMs), barX + barWidth, 102);
+  screen.setTextDatum(top_left);
 
-  // --- linha de aviso: aviso temporario tem prioridade sobre o estado ---
-  String linha = (millis() < avisoAte) ? aviso : estado;
-  if (linha.length() > 0) {
-    tela.setFont(&fonts::Font0);
-    tela.setTextColor(TFT_YELLOW);
-    tela.setTextDatum(top_center);
-    tela.drawString(caber(linha, 230), 120, 124);
-    tela.setTextDatum(top_left);
+  // --- message line: a temporary notice has priority over the status ---
+  String line = (millis() < noticeUntil) ? notice : status;
+  if (line.length() > 0) {
+    screen.setFont(&fonts::Font0);
+    screen.setTextColor(TFT_YELLOW);
+    screen.setTextDatum(top_center);
+    screen.drawString(fitText(line, 230), 120, 124);
+    screen.setTextDatum(top_left);
   }
 }
 
-void desenhar() {
-  BLOQUEAR();
-  tela.fillSprite(FUNDO);
-  if (musica.length() == 0) ecraEspera();
-  else ecraMusica();
-  tela.pushSprite(0, 0);
-  LIBERTAR();
+void draw() {
+  LOCK_STATE();
+  screen.fillSprite(COL_BACKGROUND);
+  if (track.length() == 0) drawIdleScreen();
+  else drawTrackScreen();
+  screen.pushSprite(0, 0);
+  UNLOCK_STATE();
 }
 
-void definirEstado(const String& e) {
-  BLOQUEAR();
-  estado = e;
-  LIBERTAR();
+void setStatus(const String& s) {
+  LOCK_STATE();
+  status = s;
+  UNLOCK_STATE();
 }
 
-void mostrarAviso(const String& texto, unsigned long duracao = 4000) {
-  BLOQUEAR();
-  aviso = texto;
-  avisoAte = millis() + duracao;
-  LIBERTAR();
-  Serial.println("AVISO: " + texto);
+void showNotice(const String& text, unsigned long duration = 4000) {
+  LOCK_STATE();
+  notice = text;
+  noticeUntil = millis() + duration;
+  UNLOCK_STATE();
+  Serial.println("NOTICE: " + text);
 }
 
-// Avanca o marquee: pausa 2 s no inicio, depois desliza 1 px a cada 30 ms
-void avancarMarquee() {
-  tela.setFont(&fonts::FreeSansBold12pt7b);
-  int larg = tela.textWidth(musica);
-  if (larg <= 150) { deslocamento = 0; return; }
-  if (deslocamento == 0 && millis() - inicioPausaMarquee < 2000) return;
-  if (millis() - ultimoPasso < 30) return;
-  ultimoPasso = millis();
-  deslocamento++;
-  if (deslocamento >= larg + ESPACO_MARQUEE) {
-    deslocamento = 0;
-    inicioPausaMarquee = millis();
+// Advances the marquee: pauses 2 s at the start, then slides 1 px every 30 ms
+void advanceMarquee() {
+  screen.setFont(&fonts::FreeSansBold12pt7b);
+  int width = screen.textWidth(track);
+  if (width <= 150) { scrollOffset = 0; return; }
+  if (scrollOffset == 0 && millis() - marqueePauseStart < 2000) return;
+  if (millis() - lastScrollStep < 30) return;
+  lastScrollStep = millis();
+  scrollOffset++;
+  if (scrollOffset >= width + MARQUEE_GAP) {
+    scrollOffset = 0;
+    marqueePauseStart = millis();
   }
 }
 
 // =====================================================================
 // Tokens
 // =====================================================================
-bool renovarToken() {
-  WiFiClientSecure cliente;
-  prepararCliente(cliente);
+bool refreshAccessToken() {
+  WiFiClientSecure client;
+  prepareClient(client);
   HTTPClient http;
-  http.begin(cliente, "https://accounts.spotify.com/api/token");
+  http.begin(client, "https://accounts.spotify.com/api/token");
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  String corpo = "grant_type=refresh_token&refresh_token=" + refreshToken +
-                 "&client_id=" + String(SPOTIFY_CLIENT_ID);
-  int codigo = http.POST(corpo);
-  String resposta = http.getString();
-  if (codigo < 0) {
-    char erroTls[100] = "";
-    cliente.lastError(erroTls, sizeof(erroTls));
-    Serial.printf("Token: ligacao falhou: %s | TLS: %s\n", http.errorToString(codigo).c_str(), erroTls);
+  String body = "grant_type=refresh_token&refresh_token=" + refreshToken +
+                "&client_id=" + String(SPOTIFY_CLIENT_ID);
+  int code = http.POST(body);
+  String response = http.getString();
+  if (code < 0) {
+    char tlsError[100] = "";
+    client.lastError(tlsError, sizeof(tlsError));
+    Serial.printf("Token: connection failed: %s | TLS: %s\n", http.errorToString(code).c_str(), tlsError);
   }
   http.end();
 
-  if (codigo != 200) {
-    Serial.printf("Erro ao renovar token (%d): %s\n", codigo, resposta.c_str());
-    if (codigo < 0) definirEstado("Ligacao segura falhou (ver Serial)");
-    else definirEstado("Erro token " + String(codigo) + " - refaz o get_token.py");
+  if (code != 200) {
+    Serial.printf("Error refreshing token (%d): %s\n", code, response.c_str());
+    if (code < 0) setStatus("Secure connection failed (see Serial)");
+    else setStatus("Token error " + String(code) + " - rerun get_token.py");
     return false;
   }
   JsonDocument doc;
-  if (deserializeJson(doc, resposta)) { definirEstado("Resposta do token invalida"); return false; }
+  if (deserializeJson(doc, response)) { setStatus("Invalid token response"); return false; }
 
   accessToken = doc["access_token"].as<String>();
-  long expiraEmSeg = doc["expires_in"] | 3600;
-  tokenExpiraEm = millis() + (expiraEmSeg - 60) * 1000UL;
+  long expiresInSec = doc["expires_in"] | 3600;
+  tokenExpiresAt = millis() + (expiresInSec - 60) * 1000UL;
 
+  // Spotify may rotate the refresh token: if so, keep the new one in flash (NVS)
   if (doc["refresh_token"].is<const char*>()) {
-    String novo = doc["refresh_token"].as<String>();
-    if (novo.length() > 0 && novo != refreshToken) {
-      refreshToken = novo;
+    String newToken = doc["refresh_token"].as<String>();
+    if (newToken.length() > 0 && newToken != refreshToken) {
+      refreshToken = newToken;
       prefs.putString("refresh", refreshToken);
-      Serial.println("Refresh token novo guardado na NVS.");
+      Serial.println("New refresh token saved to NVS.");
     }
   }
-  Serial.println("Access token renovado.");
+  Serial.println("Access token refreshed.");
   return true;
 }
 
-bool garantirToken() {
-  if (accessToken.length() == 0 || millis() > tokenExpiraEm) return renovarToken();
+bool ensureToken() {
+  if (accessToken.length() == 0 || millis() > tokenExpiresAt) return refreshAccessToken();
   return true;
 }
 
 // =====================================================================
 // API
 // =====================================================================
-int pedidoApi(const char* metodo, const String& caminho, String& resposta) {
-  if (!garantirToken()) return -1;
-  WiFiClientSecure cliente;
-  prepararCliente(cliente);
+int apiRequest(const char* method, const String& path, String& response) {
+  if (!ensureToken()) return -1;
+  WiFiClientSecure client;
+  prepareClient(client);
   HTTPClient http;
-  http.begin(cliente, "https://api.spotify.com/v1" + caminho);
+  http.begin(client, "https://api.spotify.com/v1" + path);
   http.addHeader("Authorization", "Bearer " + accessToken);
-  int codigo;
-  if (strcmp(metodo, "GET") == 0) {
-    codigo = http.GET();
+  int code;
+  if (strcmp(method, "GET") == 0) {
+    code = http.GET();
   } else {
     http.addHeader("Content-Length", "0");
-    codigo = http.sendRequest(metodo, "");
+    code = http.sendRequest(method, "");
   }
-  resposta = (codigo > 0) ? http.getString() : "";
-  if (codigo < 0) {
-    char erroTls[100] = "";
-    cliente.lastError(erroTls, sizeof(erroTls));
-    Serial.printf("Ligacao falhou: %s | TLS: %s\n", http.errorToString(codigo).c_str(), erroTls);
+  response = (code > 0) ? http.getString() : "";
+  if (code < 0) {
+    char tlsError[100] = "";
+    client.lastError(tlsError, sizeof(tlsError));
+    Serial.printf("Connection failed: %s | TLS: %s\n", http.errorToString(code).c_str(), tlsError);
   }
   http.end();
-  if (codigo == 401) accessToken = "";
-  return codigo;
+  if (code == 401) accessToken = "";   // token rejected: renew it on the next request
+  return code;
 }
 
-// Descarrega a capa (JPEG pequeno) e desenha-a no sprite 'capa'
-bool baixarCapa(const String& url, int larguraImagem) {
-  WiFiClientSecure cliente;
-  prepararCliente(cliente);
+// Downloads the cover (small JPEG) and draws it into the 'cover' sprite
+bool downloadCover(const String& url, int imageWidth) {
+  WiFiClientSecure client;
+  prepareClient(client);
   HTTPClient http;
-  http.begin(cliente, url);
-  int codigo = http.GET();
-  if (codigo != 200) { http.end(); return false; }
+  http.begin(client, url);
+  int code = http.GET();
+  if (code != 200) { http.end(); return false; }
 
-  int tamanho = http.getSize();
-  if (tamanho <= 0 || tamanho > 200000) { http.end(); return false; }
+  int size = http.getSize();
+  if (size <= 0 || size > 200000) { http.end(); return false; }
 
-  uint8_t* buf = (uint8_t*)ps_malloc(tamanho);
-  if (!buf) buf = (uint8_t*)malloc(tamanho);
+  uint8_t* buf = (uint8_t*)ps_malloc(size);
+  if (!buf) buf = (uint8_t*)malloc(size);
   if (!buf) { http.end(); return false; }
 
   WiFiClient* stream = http.getStreamPtr();
-  int lidos = 0;
-  unsigned long inicio = millis();
-  while (lidos < tamanho && millis() - inicio < 6000) {
-    size_t disp = stream->available();
-    if (disp) {
-      size_t quero = (size_t)(tamanho - lidos);
-      if (disp < quero) quero = disp;
-      lidos += stream->readBytes(buf + lidos, quero);
+  int bytesRead = 0;
+  unsigned long start = millis();
+  while (bytesRead < size && millis() - start < 6000) {
+    size_t avail = stream->available();
+    if (avail) {
+      size_t want = (size_t)(size - bytesRead);
+      if (avail < want) want = avail;
+      bytesRead += stream->readBytes(buf + bytesRead, want);
     } else if (!http.connected()) {
       break;
     } else {
@@ -455,148 +441,150 @@ bool baixarCapa(const String& url, int larguraImagem) {
   http.end();
 
   bool ok = false;
-  if (lidos == tamanho) {
-    float escala = (float)TAM_CAPA / (float)(larguraImagem > 0 ? larguraImagem : TAM_CAPA);
-    BLOQUEAR();   // o nucleo do ecra nao pode usar a capa enquanto a desenhamos
-    capa.fillSprite(CINZA_BARRA);
-    ok = capa.drawJpg(buf, tamanho, 0, 0, TAM_CAPA, TAM_CAPA, 0, 0, escala, escala);
-    temCapa = ok;
-    LIBERTAR();
+  if (bytesRead == size) {
+    float scale = (float)COVER_SIZE / (float)(imageWidth > 0 ? imageWidth : COVER_SIZE);
+    LOCK_STATE();   // the display core must not use the cover while we draw it
+    cover.fillSprite(COL_GREY_BAR);
+    ok = cover.drawJpg(buf, size, 0, 0, COVER_SIZE, COVER_SIZE, 0, 0, scale, scale);
+    hasCover = ok;
+    UNLOCK_STATE();
   }
   free(buf);
-  Serial.printf("Capa: %s (%d bytes)\n", ok ? "ok" : "falhou", tamanho);
+  Serial.printf("Cover: %s (%d bytes)\n", ok ? "ok" : "failed", size);
   return ok;
 }
 
-void atualizarMusica() {
-  String resposta;
-  int codigo = pedidoApi("GET", "/me/player/currently-playing", resposta);
+void updateTrack() {
+  String response;
+  int code = apiRequest("GET", "/me/player/currently-playing", response);
 
-  if (codigo == 204) {
-    BLOQUEAR(); musica = ""; idMusica = ""; estado = "Nada a tocar no Spotify"; LIBERTAR();
+  if (code == 204) {
+    LOCK_STATE(); track = ""; trackId = ""; status = "Nothing playing on Spotify"; UNLOCK_STATE();
     return;
   }
-  if (codigo != 200) {
-    if (codigo > 0) Serial.printf("currently-playing -> %d: %s\n", codigo, resposta.c_str());
-    if (codigo != 401) definirEstado("Erro API " + String(codigo));
+  if (code != 200) {
+    if (code > 0) Serial.printf("currently-playing -> %d: %s\n", code, response.c_str());
+    if (code != 401) setStatus("API error " + String(code));
     return;
   }
 
-  JsonDocument filtro;
-  filtro["is_playing"] = true;
-  filtro["progress_ms"] = true;
-  filtro["item"]["id"] = true;
-  filtro["item"]["name"] = true;
-  filtro["item"]["duration_ms"] = true;
-  filtro["item"]["artists"][0]["name"] = true;
-  filtro["item"]["album"]["images"][0]["url"] = true;
-  filtro["item"]["album"]["images"][0]["width"] = true;
+  // The full response is huge: keep only the fields we need
+  JsonDocument filter;
+  filter["is_playing"] = true;
+  filter["progress_ms"] = true;
+  filter["item"]["id"] = true;
+  filter["item"]["name"] = true;
+  filter["item"]["duration_ms"] = true;
+  filter["item"]["artists"][0]["name"] = true;
+  filter["item"]["album"]["images"][0]["url"] = true;
+  filter["item"]["album"]["images"][0]["width"] = true;
 
   JsonDocument doc;
-  if (deserializeJson(doc, resposta, DeserializationOption::Filter(filtro))) {
-    definirEstado("JSON invalido");
+  if (deserializeJson(doc, response, DeserializationOption::Filter(filter))) {
+    setStatus("Invalid JSON");
     return;
   }
   if (doc["item"].isNull()) {
-    BLOQUEAR(); musica = ""; idMusica = ""; estado = "A tocar algo sem detalhes"; LIBERTAR();
+    LOCK_STATE(); track = ""; trackId = ""; status = "Playing something without details"; UNLOCK_STATE();
     return;
   }
 
-  // 1) Ler tudo para variaveis locais (sem trinco: pode demorar)
-  String novoId = doc["item"]["id"].as<String>();
-  String novaMusica = semAcentos(doc["item"]["name"].as<String>());
-  String a = "";
+  // 1) Read everything into local variables (no mutex: this can take a while)
+  String newId = doc["item"]["id"].as<String>();
+  String newTrack = stripAccents(doc["item"]["name"].as<String>());
+  String artists = "";
   for (JsonVariant x : doc["item"]["artists"].as<JsonArray>()) {
-    if (a.length() > 0) a += ", ";
-    a += x["name"].as<String>();
+    if (artists.length() > 0) artists += ", ";
+    artists += x["name"].as<String>();
   }
-  String novoArtista = semAcentos(a);
-  bool novoATocar = doc["is_playing"] | false;
-  long novoProgresso = doc["progress_ms"] | 0;
-  long novaDuracao = doc["item"]["duration_ms"] | 1;
-  if (novaDuracao <= 0) novaDuracao = 1;
+  String newArtist = stripAccents(artists);
+  bool newIsPlaying = doc["is_playing"] | false;
+  long newProgress = doc["progress_ms"] | 0;
+  long newDuration = doc["item"]["duration_ms"] | 1;
+  if (newDuration <= 0) newDuration = 1;
 
+  // Pick the smallest cover image (64x64 is all we need)
   String url = "";
-  int larg = 0;
+  int width = 0;
   for (JsonVariant img : doc["item"]["album"]["images"].as<JsonArray>()) {
     int w = img["width"] | 0;
-    if (url.length() == 0 || (w > 0 && w < larg)) {
+    if (url.length() == 0 || (w > 0 && w < width)) {
       url = img["url"].as<String>();
-      larg = w;
+      width = w;
     }
   }
 
-  // 2) Copiar para o estado partilhado (com trinco, muito rapido)
-  bool mudouMusica;
-  BLOQUEAR();
-  mudouMusica = (novoId != idMusica);
-  musica = novaMusica;
-  artista = novoArtista;
-  aTocar = novoATocar;
-  progressoMs = novoProgresso;
-  momentoProgresso = millis();
-  duracaoMs = novaDuracao;
-  estado = "";
-  if (mudouMusica) {
-    idMusica = novoId;
-    deslocamento = 0;
-    inicioPausaMarquee = millis();
-    temCapa = false;
+  // 2) Copy to the shared state (with the mutex, very fast)
+  bool trackChanged;
+  LOCK_STATE();
+  trackChanged = (newId != trackId);
+  track = newTrack;
+  artist = newArtist;
+  isPlaying = newIsPlaying;
+  progressMs = newProgress;
+  progressTimestamp = millis();
+  durationMs = newDuration;
+  status = "";
+  if (trackChanged) {
+    trackId = newId;
+    scrollOffset = 0;
+    marqueePauseStart = millis();
+    hasCover = false;
   }
-  LIBERTAR();
+  UNLOCK_STATE();
 
-  // 3) Musica nova -> descarregar a capa (sem trinco; so a descodificacao o usa)
-  if (mudouMusica && url.length() > 0) baixarCapa(url, larg);
+  // 3) New track -> download the cover (no mutex; only the decoding uses it)
+  if (trackChanged && url.length() > 0) downloadCover(url, width);
 }
 
-void tratarErroControlo(int codigo) {
-  if (codigo == 403) mostrarAviso("Spotify recusou o comando (403)");
-  else if (codigo == 404) mostrarAviso("Abre o Spotify num dispositivo");
-  else if (codigo >= 300 || codigo < 0) mostrarAviso("Erro controlo " + String(codigo));
+void handleControlError(int code) {
+  if (code == 403) showNotice("Spotify refused the command (403)");
+  else if (code == 404) showNotice("Open Spotify on a device");
+  else if (code >= 300 || code < 0) showNotice("Control error " + String(code));
 }
 
-void executarComando(int cmd) {
-  String resposta;
-  int codigo;
-  if (cmd == PAUSAR)        codigo = pedidoApi("PUT", "/me/player/pause", resposta);
-  else if (cmd == TOCAR)    codigo = pedidoApi("PUT", "/me/player/play", resposta);
-  else if (cmd == ANTERIOR) codigo = pedidoApi("POST", "/me/player/previous", resposta);
-  else                      codigo = pedidoApi("POST", "/me/player/next", resposta);
-  if (!(codigo >= 200 && codigo < 300)) tratarErroControlo(codigo);
+void executeCommand(int cmd) {
+  String response;
+  int code;
+  if (cmd == CMD_PAUSE)         code = apiRequest("PUT", "/me/player/pause", response);
+  else if (cmd == CMD_PLAY)     code = apiRequest("PUT", "/me/player/play", response);
+  else if (cmd == CMD_PREVIOUS) code = apiRequest("POST", "/me/player/previous", response);
+  else                          code = apiRequest("POST", "/me/player/next", response);
+  if (!(code >= 200 && code < 300)) handleControlError(code);
 }
 
-// Menos pedidos quando ninguem esta a ver/ouvir = menos Wi-Fi = mais bateria
-unsigned long intervaloAtual() {
-  if (modoEcra == ECRA_APAGADO) return 15000;
-  BLOQUEAR();
-  bool tocando = aTocar;
-  LIBERTAR();
-  return tocando ? INTERVALO_PEDIDO : 10000;
+// Fewer requests when nobody is looking/listening = less Wi-Fi = more battery
+unsigned long currentPollInterval() {
+  if (screenMode == SCREEN_OFF) return 15000;
+  LOCK_STATE();
+  bool playing = isPlaying;
+  UNLOCK_STATE();
+  return playing ? POLL_INTERVAL_PLAYING_MS : 10000;
 }
 
 // ---------------------------------------------------------------------
-// Tarefa de rede (corre no nucleo 0)
+// Network task (runs on core 0)
 // ---------------------------------------------------------------------
-void tarefaRede(void*) {
-  unsigned long ultimoPedido = 0;
+void networkTask(void*) {
+  unsigned long lastRequest = 0;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
-      definirEstado("Wi-Fi em baixo, a religar...");
+      setStatus("Wi-Fi down, reconnecting...");
       WiFi.reconnect();
       vTaskDelay(pdMS_TO_TICKS(3000));
       continue;
     }
 
-    int cmd = comandoPendente;
-    if (cmd != NENHUM) {
-      comandoPendente = NENHUM;
-      executarComando(cmd);
-      vTaskDelay(pdMS_TO_TICKS((cmd == PROXIMA || cmd == ANTERIOR) ? 600 : 400));  // tempo para o Spotify aplicar
-      atualizarMusica();
-      ultimoPedido = millis();
-    } else if (millis() - ultimoPedido > intervaloAtual()) {
-      atualizarMusica();
-      ultimoPedido = millis();
+    int cmd = pendingCommand;
+    if (cmd != CMD_NONE) {
+      pendingCommand = CMD_NONE;
+      executeCommand(cmd);
+      vTaskDelay(pdMS_TO_TICKS((cmd == CMD_NEXT || cmd == CMD_PREVIOUS) ? 600 : 400));  // give Spotify time to apply it
+      updateTrack();
+      lastRequest = millis();
+    } else if (millis() - lastRequest > currentPollInterval()) {
+      updateTrack();
+      lastRequest = millis();
     }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
@@ -605,53 +593,56 @@ void tarefaRede(void*) {
 // =====================================================================
 // Wi-Fi
 // =====================================================================
-void ligarWifi() {
-  estado = "A ligar ao Wi-Fi...";
-  musica = "";
-  desenhar();
+void connectWifi() {
+  status = "Connecting to Wi-Fi...";
+  track = "";
+  draw();
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  unsigned long inicio = millis();
+  unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(250);
-    if (millis() - inicio > 20000) {
-      estado = "Wi-Fi falhou: rede 2,4 GHz? password?";
-      desenhar();
+    if (millis() - start > 20000) {
+      status = "Wi-Fi failed: 2.4 GHz network? password?";
+      draw();
       WiFi.disconnect();
       delay(2000);
       WiFi.begin(WIFI_SSID, WIFI_PASS);
-      inicio = millis();
+      start = millis();
     }
   }
-  Serial.print("Wi-Fi ligado. IP: ");
+  Serial.print("Wi-Fi connected. IP: ");
   Serial.println(WiFi.localIP());
-  estado = "Wi-Fi ligado";
-  desenhar();
+  status = "Wi-Fi connected";
+  draw();
 }
 
 // =====================================================================
-// Arranque e ciclo
+// Startup and main loop
 // =====================================================================
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
   M5.Display.setRotation(1);
-  M5.Display.setBrightness(BRILHO_NORMAL);
+  M5.Display.setBrightness(BRIGHTNESS_NORMAL);
   Serial.begin(115200);
 
-  trinco = xSemaphoreCreateRecursiveMutex();
+  stateMutex = xSemaphoreCreateRecursiveMutex();
 
-  VERDE       = M5.Display.color565(30, 215, 96);    // verde Spotify
-  CINZA_TXT   = M5.Display.color565(179, 179, 179);
-  CINZA_BARRA = M5.Display.color565(64, 64, 64);
-  FUNDO       = M5.Display.color565(18, 18, 18);     // preto Spotify
-  LARANJA     = M5.Display.color565(255, 165, 0);
+  COL_GREEN      = M5.Display.color565(30, 215, 96);    // Spotify green
+  COL_GREY_TEXT  = M5.Display.color565(179, 179, 179);
+  COL_GREY_BAR   = M5.Display.color565(64, 64, 64);
+  COL_BACKGROUND = M5.Display.color565(18, 18, 18);     // Spotify black
+  COL_ORANGE     = M5.Display.color565(255, 165, 0);
 
-  tela.setColorDepth(16);
-  tela.createSprite(M5.Display.width(), M5.Display.height());
-  capa.setColorDepth(16);
-  capa.createSprite(TAM_CAPA, TAM_CAPA);
+  screen.setColorDepth(16);
+  screen.createSprite(M5.Display.width(), M5.Display.height());
+  cover.setColorDepth(16);
+  cover.createSprite(COVER_SIZE, COVER_SIZE);
 
+  // The refresh token lives in flash (NVS) because Spotify may rotate it.
+  // The "inicial" key remembers which token secrets.h had last time: if you put
+  // a new token in secrets.h, it replaces the one stored in flash.
   prefs.begin("spotify", false);
   if (prefs.getString("inicial", "") != SPOTIFY_REFRESH_TOKEN) {
     prefs.putString("inicial", SPOTIFY_REFRESH_TOKEN);
@@ -659,99 +650,100 @@ void setup() {
   }
   refreshToken = prefs.getString("refresh", SPOTIFY_REFRESH_TOKEN);
 
-  ligarWifi();
+  connectWifi();
 
-  // Acertar o relogio (precisa de Wi-Fi). Espera ate 10 s.
-  definirEstado("A acertar o relogio...");
-  desenhar();
+  // Sync the clock (needs Wi-Fi). Waits up to 10 s.
+  setStatus("Syncing clock...");
+  draw();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   unsigned long t0 = millis();
   while (time(nullptr) < 1700000000 && millis() - t0 < 10000) delay(200);
-  Serial.printf("Relogio: %ld\n", (long)time(nullptr));
+  Serial.printf("Clock: %ld\n", (long)time(nullptr));
 
-  definirEstado("A falar com o Spotify...");
-  desenhar();
+  setStatus("Talking to Spotify...");
+  draw();
 
-  // Arranca a tarefa de rede no nucleo 0 (24 KB de pilha: o HTTPS precisa de folga)
-  ultimaAtividade = millis();
-  xTaskCreatePinnedToCore(tarefaRede, "rede", 24576, nullptr, 1, nullptr, 0);
+  // Start the network task on core 0 (24 KB of stack: HTTPS needs room)
+  lastActivity = millis();
+  xTaskCreatePinnedToCore(networkTask, "network", 24576, nullptr, 1, nullptr, 0);
 }
 
-unsigned long ultimoDesenho = 0;
+unsigned long lastDraw = 0;
 
-void mudarModoEcra(int novo) {
-  if (novo == modoEcra) return;
-  if (novo == ECRA_APAGADO) {
+void setScreenMode(int mode) {
+  if (mode == screenMode) return;
+  if (mode == SCREEN_OFF) {
     M5.Display.setBrightness(0);
-    M5.Display.sleep();                 // desliga o controlador do ecra
+    M5.Display.sleep();                 // turn off the display controller
   } else {
-    if (modoEcra == ECRA_APAGADO) M5.Display.wakeup();
-    M5.Display.setBrightness(novo == ECRA_NORMAL ? BRILHO_NORMAL : BRILHO_BAIXO);
+    if (screenMode == SCREEN_OFF) M5.Display.wakeup();
+    M5.Display.setBrightness(mode == SCREEN_NORMAL ? BRIGHTNESS_NORMAL : BRIGHTNESS_LOW);
   }
-  modoEcra = novo;
-  Serial.printf("Modo do ecra: %d\n", novo);
+  screenMode = mode;
+  Serial.printf("Screen mode: %d\n", mode);
 }
 
 void loop() {
   M5.update();
 
-  // Com o ecra escuro/apagado, o 1.o toque so acorda (e ignora os cliques desse toque)
-  if ((M5.BtnA.wasPressed() || M5.BtnB.wasPressed()) && modoEcra != ECRA_NORMAL) {
-    ultimaAtividade = millis();
-    mudarModoEcra(ECRA_NORMAL);
-    ignorarCliquesAte = millis() + 700;
+  // With the screen dim/off, the 1st press only wakes it (and ignores that press's clicks)
+  if ((M5.BtnA.wasPressed() || M5.BtnB.wasPressed()) && screenMode != SCREEN_NORMAL) {
+    lastActivity = millis();
+    setScreenMode(SCREEN_NORMAL);
+    ignoreClicksUntil = millis() + 700;
   }
-  bool ignorar = millis() < ignorarCliquesAte;
+  bool ignore = millis() < ignoreClicksUntil;
 
-  // --- Botao azul ---
-  if (!ignorar && M5.BtnA.wasSingleClicked()) {          // 1 clique: play/pausa
-    Serial.println("BtnA: 1 clique");
-    ultimaAtividade = millis();
-    BLOQUEAR();
-    if (musica.length() > 0) {
-      progressoMs = progressoAgora();
-      momentoProgresso = millis();
-      comandoPendente = aTocar ? PAUSAR : TOCAR;
-      aTocar = !aTocar;
+  // --- Blue button ---
+  if (!ignore && M5.BtnA.wasSingleClicked()) {          // 1 click: play/pause
+    Serial.println("BtnA: 1 click");
+    lastActivity = millis();
+    LOCK_STATE();
+    if (track.length() > 0) {
+      // Optimistic update: change the screen right away, Spotify confirms later
+      progressMs = currentProgress();
+      progressTimestamp = millis();
+      pendingCommand = isPlaying ? CMD_PAUSE : CMD_PLAY;
+      isPlaying = !isPlaying;
     } else {
-      comandoPendente = TOCAR;
+      pendingCommand = CMD_PLAY;
     }
-    LIBERTAR();
+    UNLOCK_STATE();
   }
-  if (!ignorar && M5.BtnA.wasDoubleClicked()) {          // 2 cliques: anterior
-    Serial.println("BtnA: 2 cliques");
-    ultimaAtividade = millis();
-    definirEstado("A voltar a anterior...");
-    comandoPendente = ANTERIOR;
+  if (!ignore && M5.BtnA.wasDoubleClicked()) {          // 2 clicks: previous
+    Serial.println("BtnA: 2 clicks");
+    lastActivity = millis();
+    setStatus("Going back...");
+    pendingCommand = CMD_PREVIOUS;
   }
-  // --- Botao lateral: proxima ---
-  if (!ignorar && M5.BtnB.wasClicked()) {
-    Serial.println("BtnB: proxima");
-    ultimaAtividade = millis();
-    definirEstado("A passar a proxima...");
-    comandoPendente = PROXIMA;
-  }
-
-  // Musica a tocar conta como atividade (acorda o ecra sozinho)
-  BLOQUEAR();
-  bool tocando = aTocar && musica.length() > 0;
-  LIBERTAR();
-  if (tocando) ultimaAtividade = millis();
-
-  unsigned long parado = millis() - ultimaAtividade;
-  if (parado > TEMPO_APAGAR) mudarModoEcra(ECRA_APAGADO);
-  else if (parado > TEMPO_ESCURECER) mudarModoEcra(ECRA_ESCURO);
-  else mudarModoEcra(ECRA_NORMAL);
-
-  // Desenhar: 30x/s normal, 5x/s escuro, nada se apagado
-  unsigned long periodo = (modoEcra == ECRA_NORMAL) ? 33 : 200;
-  if (modoEcra != ECRA_APAGADO && millis() - ultimoDesenho > periodo) {
-    ultimoDesenho = millis();
-    BLOQUEAR();
-    if (musica.length() > 0) avancarMarquee();
-    LIBERTAR();
-    desenhar();
+  // --- Side button: next ---
+  if (!ignore && M5.BtnB.wasClicked()) {
+    Serial.println("BtnB: next");
+    lastActivity = millis();
+    setStatus("Skipping to next...");
+    pendingCommand = CMD_NEXT;
   }
 
-  delay(modoEcra == ECRA_APAGADO ? 50 : 5);
+  // Music playing counts as activity (wakes the screen by itself)
+  LOCK_STATE();
+  bool playing = isPlaying && track.length() > 0;
+  UNLOCK_STATE();
+  if (playing) lastActivity = millis();
+
+  unsigned long idleMs = millis() - lastActivity;
+  if (idleMs > SLEEP_AFTER_MS) setScreenMode(SCREEN_OFF);
+  else if (idleMs > DIM_AFTER_MS) setScreenMode(SCREEN_DIM);
+  else setScreenMode(SCREEN_NORMAL);
+
+  // Draw: 30x/s normal, 5x/s dim, nothing when off
+  unsigned long period = (screenMode == SCREEN_NORMAL) ? 33 : 200;
+  if (screenMode != SCREEN_OFF && millis() - lastDraw > period) {
+    lastDraw = millis();
+    LOCK_STATE();
+    if (track.length() > 0) advanceMarquee();
+    UNLOCK_STATE();
+    draw();
+  }
+
+  delay(screenMode == SCREEN_OFF ? 50 : 5);
 }

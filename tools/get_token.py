@@ -1,17 +1,17 @@
 """
-Obter o refresh token do Spotify para o StickPlayer (M5StickS3).
-Versao 2: usa PKCE, por isso NAO precisa do Client Secret.
+Get the Spotify refresh token for StickPlayer (M5Stack StickS3).
+Uses PKCE, so it does NOT need a Client Secret.
 
-Como usar (no computador, NAO no Stick), a partir da pasta do projeto:
-    python3 ferramentas/get_token.py
+How to use (on your computer, NOT on the Stick), from the project folder:
+    python3 tools/get_token.py
 
-O script:
-  1. pede so o Client ID;
-  2. abre o browser na pagina de autorizacao do Spotify;
-  3. recebe o codigo em http://127.0.0.1:8888/callback;
-  4. troca o codigo por tokens e mostra o REFRESH TOKEN.
+The script:
+  1. asks only for the Client ID;
+  2. opens the browser on Spotify's authorisation page;
+  3. receives the code at http://127.0.0.1:8888/callback;
+  4. exchanges the code for tokens and prints the REFRESH TOKEN.
 
-So usa a biblioteca padrao do Python (nao e preciso pip install).
+Only uses the Python standard library (no pip install needed).
 """
 
 import base64
@@ -24,23 +24,23 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-REDIRECT_URI = "http://127.0.0.1:8888/callback"  # igual ao registado no Dashboard
+REDIRECT_URI = "http://127.0.0.1:8888/callback"  # must match the one registered in the Dashboard
 SCOPES = " ".join([
-    "user-read-currently-playing",   # ver a musica que esta a tocar
-    "user-read-playback-state",      # ver estado (pausa, volume, dispositivo)
-    "user-modify-playback-state",    # play/pausa/proxima (precisa de Premium)
+    "user-read-currently-playing",   # see the track that is playing
+    "user-read-playback-state",      # see playback state (paused, device)
+    "user-modify-playback-state",    # play/pause/next (needs Premium)
 ])
 
 client_id = input("Client ID: ").strip()
 
-# PKCE: em vez do secret, criamos um "segredo de uso unico" (verifier)
-# e enviamos ao Spotify apenas o hash dele (challenge).
+# PKCE: instead of a secret, we create a one-time secret (the verifier)
+# and send Spotify only its hash (the challenge).
 code_verifier = secrets.token_urlsafe(64)
 code_challenge = base64.urlsafe_b64encode(
     hashlib.sha256(code_verifier.encode()).digest()
 ).decode().rstrip("=")
 
-state = secrets.token_urlsafe(16)  # protege contra respostas forjadas
+state = secrets.token_urlsafe(16)  # protects against forged responses
 auth_url = "https://accounts.spotify.com/authorize?" + urllib.parse.urlencode({
     "client_id": client_id,
     "response_type": "code",
@@ -68,26 +68,26 @@ class CallbackHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
-        self.wfile.write("<h2>Pronto! Podes fechar esta janela e voltar ao terminal.</h2>".encode())
+        self.wfile.write("<h2>Done! You can close this window and go back to the terminal.</h2>".encode())
 
     def log_message(self, *args):
-        pass  # sem lixo no terminal
+        pass  # keep the terminal clean
 
 
-print("\nA abrir o browser para autorizares a app...")
-print("Se nao abrir sozinho, copia este link para o browser:\n" + auth_url + "\n")
+print("\nOpening the browser so you can authorise the app...")
+print("If it does not open by itself, copy this link into your browser:\n" + auth_url + "\n")
 webbrowser.open(auth_url)
 
 server = http.server.HTTPServer(("127.0.0.1", 8888), CallbackHandler)
-server.handle_request()  # espera por um unico pedido (o callback)
+server.handle_request()  # waits for a single request (the callback)
 server.server_close()
 
 if result.get("error"):
-    raise SystemExit(f"Autorizacao recusada: {result['error']}")
+    raise SystemExit(f"Authorisation refused: {result['error']}")
 if result.get("state") != state:
-    raise SystemExit("O 'state' nao bate certo. Tenta outra vez.")
+    raise SystemExit("The 'state' does not match. Try again.")
 
-# Trocar o codigo por tokens (com o verifier em vez do secret)
+# Exchange the code for tokens (with the verifier instead of a secret)
 req = urllib.request.Request(
     "https://accounts.spotify.com/api/token",
     data=urllib.parse.urlencode({
@@ -103,14 +103,14 @@ try:
     with urllib.request.urlopen(req) as resp:
         tokens = json.load(resp)
 except urllib.error.HTTPError as e:
-    raise SystemExit(f"Erro {e.code}: {e.read().decode()}")
+    raise SystemExit(f"Error {e.code}: {e.read().decode()}")
 
-print("\n=== SUCESSO ===")
-print("Scopes concedidos:", tokens.get("scope"))
-print("\nREFRESH TOKEN (guarda-o, e privado como uma palavra-passe):\n")
+print("\n=== SUCCESS ===")
+print("Granted scopes:", tokens.get("scope"))
+print("\nREFRESH TOKEN (keep it safe, it is as private as a password):\n")
 print(tokens["refresh_token"])
 
-# Teste rapido: o que esta a tocar agora?
+# Quick test: what is playing right now?
 req = urllib.request.Request(
     "https://api.spotify.com/v1/me/player/currently-playing",
     headers={"Authorization": f"Bearer {tokens['access_token']}"},
@@ -118,12 +118,12 @@ req = urllib.request.Request(
 try:
     with urllib.request.urlopen(req) as resp:
         if resp.status == 204:
-            print("\nTeste: nada a tocar neste momento (poe uma musica e volta a testar).")
+            print("\nTest: nothing playing right now (play a song and test again).")
         else:
             data = json.load(resp)
             item = data.get("item") or {}
-            artistas = ", ".join(a["name"] for a in item.get("artists", []))
-            print(f"\nTeste: a tocar agora -> {item.get('name')} - {artistas}")
+            artists = ", ".join(a["name"] for a in item.get("artists", []))
+            print(f"\nTest: now playing -> {item.get('name')} - {artists}")
 except urllib.error.HTTPError as e:
-    print(f"\nTeste falhou (erro {e.code}): {e.read().decode()}")
-    print("O refresh token acima continua valido; manda-me este erro.")
+    print(f"\nTest failed (error {e.code}): {e.read().decode()}")
+    print("The refresh token above is still valid; the test only failed.")

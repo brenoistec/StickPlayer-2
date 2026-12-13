@@ -1,106 +1,107 @@
 # StickPlayer 🎵
 
-Um mini ecrã e comando para o Spotify, feito num **M5Stack StickS3** (ESP32-S3).
+A mini Spotify display and remote, built on an **M5Stack StickS3** (ESP32-S3).
 
-Mostra a música que está a tocar na tua conta do Spotify, em qualquer dispositivo (computador, telemóvel, coluna), e permite controlá-la com os botões do Stick.
+It shows the song playing on your Spotify account, on any device (computer, phone, speaker), and lets you control it with the Stick's buttons.
 
 <p align="center">
-  <img src="imagens/stickplayer.jpg" alt="StickPlayer no ecrã inicial" width="48%">
-  <img src="imagens/stickplayer-lado.jpg" alt="Lateral do StickS3 com o botão lateral" width="48%">
+  <img src="images/stickplayer.jpg" alt="StickPlayer on its start screen" width="48%">
+  <img src="images/stickplayer-side.jpg" alt="Side of the StickS3 with the side button" width="48%">
 </p>
 
-## Funcionalidades
+## Features
 
-- **Música a tocar:** capa do álbum, nome (desliza se for comprido), artista, barra de progresso e tempos.
-- **Controlo com os botões:**
-  | Botão | Ação |
+- **Now playing:** album cover, title (scrolls if it is long), artist, progress bar and times.
+- **Button controls:**
+  | Button | Action |
   |---|---|
-  | Azul (frente), 1 clique | Play / pausa |
-  | Azul (frente), 2 cliques | Música anterior |
-  | Lateral | Próxima música |
-- **Animação fluida:** o ecrã e a rede correm em núcleos diferentes do ESP32-S3, por isso os pedidos ao Spotify não congelam a animação.
-- **Poupança de bateria:** o ecrã escurece ao fim de 30 s sem atividade e apaga-se ao fim de 2 min. Também pergunta menos vezes ao Spotify quando a música está em pausa ou o ecrã apagado. O primeiro toque com o ecrã apagado só o acorda.
-- **HTTPS verificado:** o Stick só fala com servidores com certificado válido do Spotify.
-- **Login sem Client Secret:** usa OAuth com PKCE; o Stick renova o acesso sozinho.
+  | Blue (front), 1 click | Play / pause |
+  | Blue (front), 2 clicks | Previous track |
+  | Side | Next track |
+- **Smooth animation:** the screen and the network run on different cores of the ESP32-S3, so Spotify requests never freeze the animation.
+- **Battery saving:** the screen dims after 30 s without activity and turns off after 2 min. It also polls Spotify less often when paused or with the screen off. The first press with the screen off only wakes it up.
+- **Verified HTTPS:** the Stick only talks to servers with a valid Spotify certificate.
+- **Login without a Client Secret:** uses OAuth with PKCE; the Stick renews its access on its own.
 
-## Material necessário
+## What you need
 
-- M5Stack **StickS3**
-- Conta **Spotify Premium** (a API só permite controlar a reprodução em contas Premium)
-- Rede Wi-Fi de **2,4 GHz** (o ESP32 não suporta 5 GHz)
-- [VS Code](https://code.visualstudio.com/) com a extensão [PlatformIO](https://platformio.org/)
+- An M5Stack **StickS3**
+- A **Spotify Premium** account (the API only allows playback control on Premium)
+- A **2.4 GHz** Wi-Fi network (the ESP32 does not support 5 GHz)
+- [VS Code](https://code.visualstudio.com/) with the [PlatformIO](https://platformio.org/) extension
 - Python 3
 
-## Como instalar
+## Setup
 
-### 1. Criar a app no Spotify
+### 1. Create the Spotify app
 
-1. Vai a [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) e clica em **Create app**.
-2. Em **Redirect URIs**, adiciona `http://127.0.0.1:8888/callback` e clica em **Add**.
-3. Em **APIs used**, escolhe **Web API**.
-4. Guarda o **Client ID**.
+1. Go to [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and click **Create app**.
+2. Under **Redirect URIs**, add `http://127.0.0.1:8888/callback` and click **Add**.
+3. Under **APIs used**, choose **Web API**.
+4. Copy the **Client ID**.
 
-### 2. Obter o refresh token
+### 2. Get the refresh token
 
-Na pasta do projeto, corre:
+From the project folder, run:
 
 ```bash
-python3 ferramentas/get_token.py
+python3 tools/get_token.py
 ```
 
-O script pede o Client ID, abre o browser para autorizares a app e mostra o **refresh token** no terminal.
+The script asks for the Client ID, opens the browser so you can authorise the app, and prints the **refresh token** in the terminal.
 
-> No macOS, se aparecer o erro `CERTIFICATE_VERIFY_FAILED`, corre primeiro o `Install Certificates.command` que está na pasta do Python em Aplicações.
+> On macOS, if you get a `CERTIFICATE_VERIFY_FAILED` error, first run `Install Certificates.command`, found in the Python folder inside Applications.
 
-### 3. Preencher os segredos
+### 3. Fill in the secrets
 
-Copia `src/secrets_example.h` para `src/secrets.h` e preenche o nome e a password do Wi-Fi, o Client ID e o refresh token.
+Copy `src/secrets_example.h` to `src/secrets.h` and fill in your Wi-Fi name and password, the Client ID and the refresh token.
 
-O `secrets.h` está no `.gitignore` e nunca é publicado.
+`secrets.h` is in `.gitignore` and is never published.
 
-### 4. Enviar para o Stick
+### 4. Upload to the Stick
 
-1. Abre a pasta do projeto no VS Code.
-2. Liga o Stick por USB e põe-no em **modo de download**: mantém o botão de ligar carregado até o LED verde piscar.
-3. Clica em **Upload** (→) na barra do PlatformIO.
-4. No fim, carrega uma vez no botão de ligar para reiniciar.
+1. Open the project folder in VS Code.
+2. Connect the Stick over USB and put it in **download mode**: hold the power button until the green LED blinks.
+3. Click **Upload** (→) in the PlatformIO toolbar.
+4. When it finishes, press the power button once to restart.
 
-## Problemas comuns
+## Troubleshooting
 
-| No ecrã | Solução |
+| On screen | Fix |
 |---|---|
-| `Wi-Fi falhou` | Confirma que a rede é de 2,4 GHz e que a password está certa. |
-| `Erro token 400` | O refresh token expirou ou foi revogado. Corre o `get_token.py` outra vez e faz upload. |
-| `Ligacao segura falhou` | Os certificados mudaram. Regenera-os (ver abaixo) e faz upload. |
-| `Abre o Spotify num dispositivo` | Não há nenhum leitor do Spotify ativo para controlar. |
+| `Wi-Fi failed` | Check that the network is 2.4 GHz and the password is right. |
+| `Token error 400` | The refresh token expired or was revoked. Run `get_token.py` again and re-upload. |
+| `Secure connection failed` | The certificates changed. Regenerate them (see below) and re-upload. |
+| `Open Spotify on a device` | There is no active Spotify player to control. |
 
-### Regenerar os certificados
+### Regenerate the certificates
 
 ```bash
 cd src
-python3 ../ferramentas/gerar_certificados.py
+python3 ../tools/generate_certificates.py
 ```
 
-Liga-se aos servidores do Spotify, descobre os certificados raiz que usam e reescreve o `src/certificados.h`.
+It connects to Spotify's servers, finds the root certificates they use and rewrites `src/certificates.h`.
 
-## Estrutura do projeto
+## Project structure
 
 ```
 StickPlayer/
-├── platformio.ini            configuração da placa e bibliotecas
+├── platformio.ini              board and library configuration
 ├── src/
-│   ├── main.cpp              o programa do Stick
-│   ├── certificados.h        certificados raiz do Spotify (HTTPS)
-│   └── secrets_example.h     modelo para o secrets.h
-└── ferramentas/
-    ├── get_token.py          login no Spotify (PKCE) → refresh token
-    └── gerar_certificados.py gera o certificados.h
+│   ├── main.cpp                the Stick's program
+│   ├── certificates.h          Spotify root certificates (HTTPS)
+│   └── secrets_example.h       template for secrets.h
+├── tools/
+│   ├── get_token.py            Spotify login (PKCE) -> refresh token
+│   └── generate_certificates.py  generates certificates.h
+└── images/                     photos used in this README
 ```
 
-## Bibliotecas
+## Libraries
 
-- [M5Unified](https://github.com/m5stack/M5Unified): ecrã, botões e bateria
-- [M5PM1](https://github.com/m5stack/M5PM1): gestão de energia do StickS3
-- [ArduinoJson](https://arduinojson.org/): leitura das respostas da API
+- [M5Unified](https://github.com/m5stack/M5Unified): screen, buttons and battery
+- [M5PM1](https://github.com/m5stack/M5PM1): StickS3 power management
+- [ArduinoJson](https://arduinojson.org/): parsing the API responses
 
-Este projeto não é afiliado ao Spotify.
+This project is not affiliated with Spotify.

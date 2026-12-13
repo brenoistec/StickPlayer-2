@@ -1,12 +1,12 @@
-// Modelo do ficheiro de segredos.
+// Template for the secrets file.
 //
-// 1. Copia este ficheiro para "secrets.h" (na mesma pasta src/).
-// 2. Preenche os 4 valores.
-// 3. O secrets.h esta no .gitignore: nunca vai para o GitHub.
+// 1. Copy this file to "secrets.h" (in the same src/ folder).
+// 2. Fill in the 4 values.
+// 3. secrets.h is listed in .gitignore: it never goes to GitHub.
 
 #pragma once
 
-#define WIFI_SSID             "nome-da-rede-2.4GHz"   // o ESP32 so liga a redes de 2,4 GHz
-#define WIFI_PASS             "password-do-wifi"
-#define SPOTIFY_CLIENT_ID     "client-id-da-tua-app"  // developer.spotify.com/dashboard
-#define SPOTIFY_REFRESH_TOKEN "refresh-token"         // obtido com ferramentas/get_token.py
+#define WIFI_SSID             "your-2.4GHz-network"   // the ESP32 only connects to 2.4 GHz networks
+#define WIFI_PASS             "your-wifi-password"
+#define SPOTIFY_CLIENT_ID     "your-app-client-id"    // developer.spotify.com/dashboard
+#define SPOTIFY_REFRESH_TOKEN "refresh-token"         // obtained with tools/get_token.py
